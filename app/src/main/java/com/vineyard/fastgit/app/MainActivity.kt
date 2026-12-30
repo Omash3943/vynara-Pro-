@@ -1,0 +1,174 @@
+package com.vineyard.fastgit.app
+
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.google.android.gms.ads.MobileAds
+import com.vineyard.fastgit.app.ui.MainScreen
+import com.vineyard.fastgit.app.ui.screens.AuthScreen
+import com.vineyard.fastgit.app.ui.theme.FastGitTheme
+import com.vineyard.fastgit.app.utils.AppLogger
+import com.vineyard.fastgit.app.viewmodel.AuthViewModel
+import com.vineyard.fastgit.app.viewmodel.SettingsViewModel
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+
+class MainActivity : ComponentActivity() {
+
+    private var authViewModelInstance: AuthViewModel? = null
+    private val STORAGE_PERMISSION_REQUEST_CODE = 1001
+    private val NOTIFICATION_PERMISSION_REQUEST_CODE = 1002
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+
+        try {
+            enableEdgeToEdge()
+        } catch (e: Throwable) {
+            AppLogger.e("MainActivity", "enableEdgeToEdge not supported: ${e.message}")
+        }
+
+        // Initialize Global Crash Handler & App Log directory
+        AppLogger.initCrashHandler(this)
+
+        // Initialize Google Mobile Ads SDK on a background thread
+        lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                MobileAds.initialize(this@MainActivity) {}
+            } catch (e: Throwable) {
+                AppLogger.e("MainActivity", "MobileAds initialization failed: ${e.message}")
+            }
+        }
+
+        // Request legacy storage permissions on Android 9 and below if needed
+        checkAndRequestStoragePermissions()
+        // Request notification permission on Android 13+ for foreground upload/download notifications
+        checkAndRequestNotificationPermission()
+
+        setContent {
+            val settingsViewModel: SettingsViewModel = viewModel()
+            val themeMode by settingsViewModel.themeMode.collectAsState()
+            val systemDark = isSystemInDarkTheme()
+
+            // Resolve whether to display Dark or Light theme with case-insensitive matching
+            val isDarkTheme = when (themeMode.trim().lowercase()) {
+                "light" -> false
+                "dark" -> true
+                else -> systemDark
+            }
+
+            FastGitTheme(darkTheme = isDarkTheme) {
+                val authViewModel: AuthViewModel = viewModel()
+                authViewModelInstance = authViewModel
+
+                LaunchedEffect(intent) {
+                    handleOAuthIntent(intent, authViewModel)
+                }
+
+                val isLoggedIn by authViewModel.isLoggedIn.collectAsState()
+                val isAddingAccount by authViewModel.isAddingAccount.collectAsState()
+
+                if (isLoggedIn && !isAddingAccount) {
+                    MainScreen(authViewModel = authViewModel)
+                } else {
+                    AuthScreen(
+                        authViewModel = authViewModel,
+                        onLoginSuccess = {
+                            authViewModel.cancelAddAccount()
+                        },
+                        onDismiss = {
+                            authViewModel.cancelAddAccount()
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        authViewModelInstance?.let { vm ->
+            handleOAuthIntent(intent, vm)
+        }
+    }
+
+    private fun handleOAuthIntent(intent: Intent?, authViewModel: AuthViewModel) {
+        val data = intent?.data
+        if (data != null && data.scheme == "fastgit" && data.host == "oauth-callback") {
+            val code = data.getQueryParameter("code")
+            val error = data.getQueryParameter("error")
+            if (!code.isNullOrEmpty()) {
+                AppLogger.i("MainActivity", "OAuth deep link received code successfully!")
+                authViewModel.handleOAuthCode(code)
+            } else if (!error.isNullOrEmpty()) {
+                AppLogger.e("MainActivity", "OAuth deep link received error: $error")
+                authViewModel.setOAuthError("GitHub OAuth authorization failed: $error")
+            }
+        }
+    }
+
+    private fun checkAndRequestStoragePermissions() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            // Android 9 and below: Request standard read/write external storage permissions
+            val writePerm = ContextCompat.checkSelfPermission(this, Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            val readPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.READ_EXTERNAL_STORAGE)
+            if (writePerm != PackageManager.PERMISSION_GRANTED || readPerm != PackageManager.PERMISSION_GRANTED) {
+                val permissionsToRequest: Array<String> = arrayOf(
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                    Manifest.permission.READ_EXTERNAL_STORAGE
+                )
+                ActivityCompat.requestPermissions(
+                    this,
+                    permissionsToRequest,
+                    STORAGE_PERMISSION_REQUEST_CODE
+                )
+            }
+        }
+    }
+
+    private fun checkAndRequestNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val notifPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            if (notifPerm != PackageManager.PERMISSION_GRANTED) {
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    NOTIFICATION_PERMISSION_REQUEST_CODE
+                )
+            }
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == STORAGE_PERMISSION_REQUEST_CODE) {
+            val granted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+            if (granted) {
+                AppLogger.s("Permissions", "External storage write/read permissions granted by user.")
+            } else {
+                AppLogger.i("Permissions", "Storage permission result received. Logging will proceed to accessible paths.")
+            }
+        } else if (requestCode == NOTIFICATION_PERMISSION_REQUEST_CODE) {
+            val granted = grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }
+            if (granted) {
+                AppLogger.s("Permissions", "Notification permission granted for foreground transfer status.")
+            } else {
+                AppLogger.i("Permissions", "Notification permission not granted. Foreground transfers will still run.")
+            }
+        }
+    }
+}
